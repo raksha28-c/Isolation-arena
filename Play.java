@@ -2,11 +2,15 @@ import static client.Action.move;
 
 import client.Action;
 import client.AgentClient;
+import client.BoardState;
 import client.EndInfo;
 import client.StartInfo;
 import client.TurnState;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /*
  * AgentWars Java Starter — edit setupMatch, onTurn, and onMatchEnd.
@@ -38,6 +42,30 @@ public class Play {
     // Persistent state shared across all matches in a session.
     private static final Map<String, Object> TOURNAMENT_STATE = new LinkedHashMap<>();
 
+    private static final class MatchContext {
+        private final String you;
+        private int[] escapeBombPosition;
+        private int[] expectedEscapePosition;
+        private final List<String> escapeRoute = new ArrayList<>();
+
+        private MatchContext(String you) {
+            this.you = you;
+        }
+
+        private void startEscapePlan(int[] bombPosition, List<String> route) {
+            escapeBombPosition = bombPosition.clone();
+            expectedEscapePosition = bombPosition.clone();
+            escapeRoute.clear();
+            escapeRoute.addAll(route);
+        }
+
+        private void clearEscapePlan() {
+            escapeBombPosition = null;
+            expectedEscapePosition = null;
+            escapeRoute.clear();
+        }
+    }
+
     public static void main(String[] args) {
         AgentClient.run(Play::setupMatch, Play::onTurn, Play::onMatchEnd, TOURNAMENT_STATE);
     }
@@ -50,10 +78,7 @@ public class Play {
      * @return any per-match state object you want passed to {@code onTurn} and {@code onMatchEnd}
      */
     public static Object setupMatch(StartInfo start, Map<String, Object> tournamentState) {
-        Map<String, Object> matchState = new LinkedHashMap<>();
-        matchState.put("you", start.you);
-        matchState.put("matchId", start.matchId);
-        return matchState;
+        return new MatchContext(start.you);
     }
 
     /**
@@ -65,6 +90,23 @@ public class Play {
         Object matchState,
         Map<String, Object> tournamentState
     ) {
+        MatchContext context = matchState instanceof MatchContext ? (MatchContext) matchState : null;
+        if (context != null) {
+            Action escapeAction = continueBombEscape(state, context);
+            if (escapeAction != null) {
+                return escapeAction;
+            }
+        }
+
+        OpponentModel.MoveEstimate opponentMoves = OpponentModel.estimateMoves(state);
+        if (state.hasBomb && context != null) {
+            Optional<BombPlanner.Plan> plan = BombPlanner.plan(state);
+            if (plan.isPresent() && shouldPlaceBomb(state, plan.get(), opponentMoves)) {
+                context.startEscapePlan(state.pos, plan.get().escapeRoute);
+                return plan.get().toAction();
+            }
+        }
+
         String chosen = ArenaEvaluator.chooseMove(state);
         if (chosen == null) {
             return move("N");
@@ -75,14 +117,14 @@ public class Play {
     /**
      * Called when a match ends. Update {@code tournamentState} to track stats across matches.
      */
-    @SuppressWarnings("unchecked")
     public static void onMatchEnd(
         EndInfo end,
         Object matchState,
         Map<String, Object> tournamentState
     ) {
-        Map<String, Object> ms = (Map<String, Object>) matchState;
-        String you = ms != null ? (String) ms.get("you") : null;
+        String you = matchState instanceof MatchContext
+            ? ((MatchContext) matchState).you
+            : null;
 
         int played = (int) tournamentState.getOrDefault("played", 0) + 1;
         int wins = (int) tournamentState.getOrDefault("wins", 0) + (end.didWin(you) ? 1 : 0);
@@ -96,5 +138,146 @@ public class Play {
         tournamentState.put("losses", losses);
 
         System.out.println("[Stats] played=" + played + " W=" + wins + " D=" + draws + " L=" + losses);
+    }
+
+    private static boolean shouldPlaceBomb(
+        TurnState state,
+        BombPlanner.Plan plan,
+        OpponentModel.MoveEstimate opponentMoves
+    ) {
+        if (plan.escapeUsesUnseenCells
+            || !plan.opponentPositionKnown
+            || !plan.opponentInBlast
+            || plan.opponentEscapeDestinations != 0
+            || !opponentMoves.positionKnown) {
+            return false;
+        }
+
+        for (int[] destination : opponentMoves.destinations()) {
+            if (!BombPlanner.isInBlast(state.pos, destination)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Action continueBombEscape(TurnState state, MatchContext context) {
+        if (context.escapeBombPosition == null) {
+            return null;
+        }
+
+        if (state.placed == null
+            || !samePosition(state.placed.pos, context.escapeBombPosition)
+            || !samePosition(state.pos, context.expectedEscapePosition)) {
+            context.clearEscapePlan();
+            return null;
+        }
+
+        if (!BombPlanner.isInBlast(context.escapeBombPosition, state.pos)) {
+            context.clearEscapePlan();
+            return null;
+        }
+
+        if (context.escapeRoute.isEmpty()) {
+            return emergencyBombEscape(state, context);
+        }
+
+        String direction = context.escapeRoute.get(0);
+        if (!state.board.isLegalMove(state.pos, direction, state.opp)) {
+            List<String> replacementRoute = findEscapeRoute(
+                state,
+                context.escapeBombPosition,
+                context.escapeRoute.size()
+            );
+            if (replacementRoute == null) {
+                return emergencyBombEscape(state, context);
+            }
+            context.escapeRoute.clear();
+            context.escapeRoute.addAll(replacementRoute);
+            direction = context.escapeRoute.get(0);
+        }
+
+        context.escapeRoute.remove(0);
+        context.expectedEscapePosition = BoardState.simulateMove(state.pos, direction);
+        return move(direction);
+    }
+
+    private static Action emergencyBombEscape(TurnState state, MatchContext context) {
+        String bestDirection = null;
+        int bestDistance = -1;
+        for (String direction : state.board.legalMoves(state.pos, state.opp)) {
+            int[] destination = BoardState.simulateMove(state.pos, direction);
+            int distance = Math.max(
+                Math.abs(destination[0] - context.escapeBombPosition[0]),
+                Math.abs(destination[1] - context.escapeBombPosition[1])
+            );
+            if (distance > bestDistance) {
+                bestDistance = distance;
+                bestDirection = direction;
+            }
+        }
+
+        if (bestDirection == null) {
+            context.clearEscapePlan();
+            return null;
+        }
+
+        context.escapeRoute.clear();
+        context.expectedEscapePosition = BoardState.simulateMove(state.pos, bestDirection);
+        return move(bestDirection);
+    }
+
+    private static List<String> findEscapeRoute(TurnState state, int[] bombPosition, int movesAvailable) {
+        if (movesAvailable <= 0 || state.pos == null) {
+            return null;
+        }
+
+        boolean[][] visited = new boolean[state.board.size][state.board.size];
+        List<String> route = new ArrayList<>(movesAvailable);
+        visited[state.pos[0]][state.pos[1]] = true;
+        return searchEscapeRoute(state, state.pos, bombPosition, movesAvailable, visited, route)
+            ? route
+            : null;
+    }
+
+    private static boolean searchEscapeRoute(
+        TurnState state,
+        int[] current,
+        int[] bombPosition,
+        int movesRemaining,
+        boolean[][] visited,
+        List<String> route
+    ) {
+        if (movesRemaining == 0) {
+            return !BombPlanner.isInBlast(bombPosition, current);
+        }
+
+        for (String direction : BoardState.DIRECTIONS) {
+            int[] next = BoardState.simulateMove(current, direction);
+            if (!state.board.inBounds(next[0], next[1])
+                || state.board.isBlocked(next[0], next[1])
+                || visited[next[0]][next[1]]
+                || (state.opp != null && samePosition(next, state.opp))) {
+                continue;
+            }
+
+            visited[next[0]][next[1]] = true;
+            route.add(direction);
+            if (searchEscapeRoute(state, next, bombPosition, movesRemaining - 1, visited, route)) {
+                return true;
+            }
+            route.remove(route.size() - 1);
+            visited[next[0]][next[1]] = false;
+        }
+        return false;
+    }
+
+    private static boolean samePosition(int[] left, int[] right) {
+        return left != null
+            && right != null
+            && left.length >= 2
+            && right.length >= 2
+            && left[0] == right[0]
+            && left[1] == right[1];
     }
 }
