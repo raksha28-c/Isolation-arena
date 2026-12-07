@@ -47,9 +47,11 @@ public class Play {
         private int[] escapeBombPosition;
         private int[] expectedEscapePosition;
         private final List<String> escapeRoute = new ArrayList<>();
+        private final CompetitiveStrategy.Memory strategyMemory;
 
-        private MatchContext(String you) {
+        private MatchContext(String you, int boardSize) {
             this.you = you;
+            this.strategyMemory = new CompetitiveStrategy.Memory(boardSize);
         }
 
         private void startEscapePlan(int[] bombPosition, List<String> route) {
@@ -78,7 +80,7 @@ public class Play {
      * @return any per-match state object you want passed to {@code onTurn} and {@code onMatchEnd}
      */
     public static Object setupMatch(StartInfo start, Map<String, Object> tournamentState) {
-        return new MatchContext(start.you);
+        return new MatchContext(start.you, start.size);
     }
 
     /**
@@ -96,6 +98,10 @@ public class Play {
             if (escapeAction != null) {
                 return escapeAction;
             }
+            Action threatAction = escapeOpponentBomb(state, context);
+            if (threatAction != null) {
+                return threatAction;
+            }
         }
 
         OpponentModel.MoveEstimate opponentMoves = OpponentModel.estimateMoves(state);
@@ -107,7 +113,10 @@ public class Play {
             }
         }
 
-        String chosen = ArenaEvaluator.chooseMove(state);
+        String chosen = CompetitiveStrategy.chooseMove(
+            state,
+            context != null ? context.strategyMemory : new CompetitiveStrategy.Memory(state.board.size)
+        );
         if (chosen == null) {
             return move("N");
         }
@@ -152,12 +161,6 @@ public class Play {
             || !opponentMoves.positionKnown) {
             return false;
         }
-
-        for (int[] destination : opponentMoves.destinations()) {
-            if (!BombPlanner.isInBlast(state.pos, destination)) {
-                return false;
-            }
-        }
         return true;
     }
 
@@ -169,11 +172,6 @@ public class Play {
         if (state.placed == null
             || !samePosition(state.placed.pos, context.escapeBombPosition)
             || !samePosition(state.pos, context.expectedEscapePosition)) {
-            context.clearEscapePlan();
-            return null;
-        }
-
-        if (!BombPlanner.isInBlast(context.escapeBombPosition, state.pos)) {
             context.clearEscapePlan();
             return null;
         }
@@ -202,14 +200,50 @@ public class Play {
         return move(direction);
     }
 
+    private static Action escapeOpponentBomb(TurnState state, MatchContext context) {
+        if (state.placed == null || state.placed.pos == null
+            || !BombPlanner.isInBlast(state.placed.pos, state.pos)) {
+            return null;
+        }
+        if (context.escapeBombPosition == null) {
+            int moves = state.placed.cd != null ? Math.max(1, state.placed.cd) : 5;
+            List<String> route = findEscapeRoute(state, state.placed.pos, moves);
+            if (route != null && routeIsKnown(state, route)) {
+                context.startEscapePlan(state.placed.pos, route);
+            } else {
+                return emergencyBombEscape(state, state.placed.pos);
+            }
+        }
+        return continueBombEscape(state, context);
+    }
+
+    private static boolean routeIsKnown(TurnState state, List<String> route) {
+        int[] position = state.pos.clone();
+        for (String direction : route) {
+            position = BoardState.simulateMove(position, direction);
+            if (!state.board.isSeen(position[0], position[1])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static Action emergencyBombEscape(TurnState state, MatchContext context) {
+        Action action = emergencyBombEscape(state, context.escapeBombPosition);
+        if (action == null) {
+            context.clearEscapePlan();
+        }
+        return action;
+    }
+
+    private static Action emergencyBombEscape(TurnState state, int[] bombPosition) {
         String bestDirection = null;
         int bestDistance = -1;
         for (String direction : state.board.legalMoves(state.pos, state.opp)) {
             int[] destination = BoardState.simulateMove(state.pos, direction);
             int distance = Math.max(
-                Math.abs(destination[0] - context.escapeBombPosition[0]),
-                Math.abs(destination[1] - context.escapeBombPosition[1])
+                Math.abs(destination[0] - bombPosition[0]),
+                Math.abs(destination[1] - bombPosition[1])
             );
             if (distance > bestDistance) {
                 bestDistance = distance;
@@ -218,12 +252,9 @@ public class Play {
         }
 
         if (bestDirection == null) {
-            context.clearEscapePlan();
             return null;
         }
 
-        context.escapeRoute.clear();
-        context.expectedEscapePosition = BoardState.simulateMove(state.pos, bestDirection);
         return move(bestDirection);
     }
 
