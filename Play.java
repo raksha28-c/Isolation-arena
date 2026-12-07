@@ -1,5 +1,4 @@
 import static client.Action.move;
-import static client.Action.placeBomb;
 
 import client.Action;
 import client.AgentClient;
@@ -7,9 +6,7 @@ import client.EndInfo;
 import client.StartInfo;
 import client.TurnState;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Random;
 
 /*
  * AgentWars Java Starter — edit setupMatch, onTurn, and onMatchEnd.
@@ -40,7 +37,6 @@ public class Play {
 
     // Persistent state shared across all matches in a session.
     private static final Map<String, Object> TOURNAMENT_STATE = new LinkedHashMap<>();
-    private static final Random RNG = new Random();
 
     public static void main(String[] args) {
         AgentClient.run(Play::setupMatch, Play::onTurn, Play::onMatchEnd, TOURNAMENT_STATE);
@@ -69,20 +65,10 @@ public class Play {
         Object matchState,
         Map<String, Object> tournamentState
     ) {
-        List<String> legal = state.board.legalMoves(state.pos, state.opp);
-        if (legal.isEmpty()) {
+        String chosen = ArenaEvaluator.chooseMove(state);
+        if (chosen == null) {
             return move("N");
         }
-
-        /* Example bomb usage:
-        if (state.hasBomb) {
-            return placeBomb(3);
-        } */
-        if (false && state.hasBomb) {
-            return placeBomb(3);
-        }
-
-        String chosen = legal.get(RNG.nextInt(legal.size()));
         return move(chosen);
     }
 
