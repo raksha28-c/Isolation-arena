@@ -51,7 +51,7 @@ public final class Action {
      * <p>Placing a bomb consumes your turn (you stay on your current tile and do
      * not leave a trail). Requires {@code state.hasBomb} to be {@code true}.
      * When the countdown reaches {@code 0}, the bomb detonates in a 3x3 blast
-     * centered on its tile, destroying trails, obstacles, and any agent caught
+     * centered on its tile, destroying trails (fixed obstacles are indestructible), and any agent caught
      * inside (hitting both agents results in a draw).
      *
      * @param countdown turns until detonation ({@code 2..5})

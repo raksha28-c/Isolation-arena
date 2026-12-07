@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -112,12 +113,17 @@ public final class AgentClient {
             throw new IllegalArgumentException("TEAM_TOKEN is required");
         }
         String resolvedToken = teamToken.trim();
+        String wsUrl = normalizeWsUrl(serverUrl);
 
         LocalViewer viewer = LocalViewer.start(viewerPort);
+        viewer.setMode(mode);
         AtomicBoolean running = new AtomicBoolean(true);
+        AtomicBoolean holdViewerOnExit = new AtomicBoolean(false);
+        CountDownLatch exitLatch = new CountDownLatch(1);
 
         Thread shutdownHook = new Thread(() -> {
             running.set(false);
+            exitLatch.countDown();
             viewer.stop();
         }, "agent-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
@@ -141,10 +147,10 @@ public final class AgentClient {
                 WebSocket ws = null;
 
                 try {
-                    System.out.println("[Client] Connecting to " + serverUrl + " (mode=" + mode + ")");
+                    System.out.println("[Client] Connecting to " + wsUrl + " (mode=" + mode + ")");
                     ws = http.newWebSocketBuilder()
                         .connectTimeout(Duration.ofSeconds(10))
-                        .buildAsync(URI.create(serverUrl), new WebSocket.Listener() {
+                        .buildAsync(URI.create(wsUrl), new WebSocket.Listener() {
                             @Override
                             public void onOpen(WebSocket webSocket) {
                                 webSocket.request(1);
@@ -235,7 +241,12 @@ public final class AgentClient {
                                 }
                                 TurnState state = TurnState.fromProtocol(msg, board);
                                 lastTurnState = state;
-                                Action action = handler.onTurn(state, matchState, tournamentState);
+                                Action action = null;
+                                try {
+                                    action = handler.onTurn(state, matchState, tournamentState);
+                                } catch (Exception turnEx) {
+                                    System.err.println("[Client] Error in onTurn (t=" + state.t + "): " + turnEx.getMessage());
+                                }
                                 if (action == null) {
                                     List<String> legal = state.board.legalMoves(state.pos, state.opp);
                                     action = Action.move(legal.isEmpty() ? "N" : legal.get(0));
@@ -271,6 +282,9 @@ public final class AgentClient {
                                 System.out.println("[Lobby] Done! played=" + played + " W=" + wins + " D=" + draws + " L=" + losses + " pts=" + points);
                                 viewer.setStatus("TOURNAMENT DONE (" + points + " pts)");
                                 viewer.addEvent("Tournament complete: W=" + wins + " D=" + draws + " L=" + losses + " pts=" + points);
+                                if (viewer.getPort() > 0) {
+                                    holdViewerOnExit.set(true);
+                                }
                                 sessionDone = true;
                                 running.set(false);
                             }
@@ -379,11 +393,38 @@ public final class AgentClient {
                 }
             }
         } finally {
+            if (holdViewerOnExit.get() && viewer.getPort() > 0) {
+                System.out.println("[Viewer] View match replay at http://127.0.0.1:" + viewer.getPort() + "/ (press Ctrl+C to exit)");
+                try {
+                    exitLatch.await();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             try {
                 Runtime.getRuntime().removeShutdownHook(shutdownHook);
             } catch (IllegalStateException ignored) {}
             viewer.stop();
         }
+    }
+
+    private static String normalizeWsUrl(String serverUrl) {
+        String trimmed = serverUrl == null ? "" : serverUrl.trim();
+        if (trimmed.isEmpty()) {
+            trimmed = "ws://localhost:8080/ws/agent";
+        }
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        if (trimmed.startsWith("http://")) {
+            trimmed = "ws://" + trimmed.substring(7);
+        } else if (trimmed.startsWith("https://")) {
+            trimmed = "wss://" + trimmed.substring(8);
+        }
+        if (!trimmed.endsWith("/ws/agent")) {
+            trimmed = trimmed + "/ws/agent";
+        }
+        return trimmed;
     }
 
     private static void sendJson(WebSocket ws, Map<String, Object> payload) {
